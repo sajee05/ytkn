@@ -1,7 +1,12 @@
+import type { AiBinaryAttachment } from '../../types';
 import { AbstractProvider } from './base';
 import { requestUrlJson } from './requestUrlJson';
 
 const GEMINI_API_ROOT = 'https://generativelanguage.googleapis.com/v1beta';
+
+type GeminiRequestPart =
+	| { text: string }
+	| { inlineData: { mimeType: string; data: string } };
 
 interface GeminiPart {
 	text?: string;
@@ -38,15 +43,25 @@ export class GeminiProvider extends AbstractProvider {
 		super(model, temperature, requestTimeoutMs);
 	}
 
-	protected async requestCompletion(prompt: string, signal?: AbortSignal): Promise<{ text: string; truncated: boolean }> {
+	protected async requestCompletion(
+		prompt: string,
+		signal?: AbortSignal,
+		attachments?: AiBinaryAttachment[],
+	): Promise<{ text: string; truncated: boolean }> {
 		const modelPath = normalizeModelPath(this.model);
+		const parts: GeminiRequestPart[] = [
+			...(attachments ?? []).map((att) => ({
+				inlineData: { mimeType: att.mimeType, data: att.base64Data },
+			})),
+			{ text: prompt },
+		];
 		const response = await requestUrlJson<GeminiResponse>(
 			`${GEMINI_API_ROOT}/${modelPath}:generateContent`,
 			{
 				method: 'POST',
 				headers: { 'x-goog-api-key': this.apiKey },
 				body: {
-					contents: [{ role: 'user', parts: [{ text: prompt }] }],
+					contents: [{ role: 'user', parts }],
 					generationConfig: { temperature: this.temperature },
 				},
 				timeoutMs: this.requestTimeoutMs,

@@ -85,7 +85,18 @@ vi.mock('obsidian', () => {
 		}
 	}
 
-	return { Editor: class { }, MarkdownView, Modal: class { }, Notice, Plugin, Setting: class { }, TFile, setIcon: mocks.setIcon };
+	return {
+		Editor: class { },
+		FuzzySuggestModal: class { },
+		MarkdownView,
+		Modal: class { },
+		Notice,
+		Plugin,
+		Setting: class { },
+		TFile,
+		loadPdfJs: vi.fn(),
+		setIcon: mocks.setIcon,
+	};
 });
 
 vi.mock('../src/ui/settings/settingsScreen', () => ({

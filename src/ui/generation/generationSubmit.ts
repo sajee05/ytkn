@@ -125,6 +125,7 @@ export function buildGenerationSubmit(state: GenerationFormState): GenerationSub
 				: undefined,
 			temperature: parsedTemperature,
 			...(Number.isFinite(parsedTimeoutSecs) && (parsedTimeoutSecs ?? 0) > 0 ? { requestTimeoutMs: Math.round((parsedTimeoutSecs ?? 0) * 1000) } : {}),
+			...(effectiveUseAi && state.contextFiles.length > 0 ? { contextFiles: state.contextFiles } : {}),
 		},
 	};
 }

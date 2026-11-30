@@ -1,4 +1,4 @@
-import type { AIModelProvider, ModelConfig, ReliabilitySettings } from '../../types';
+import type { AIModelProvider, AiBinaryAttachment, ModelConfig, ReliabilitySettings } from '../../types';
 import { log } from '../../logging/logger';
 import { getErrorMessage } from '../../utils';
 import { createProvider } from '../providers/factory';
@@ -8,8 +8,10 @@ import { ResponseCache, sharedResponseCache } from './responseCache';
 
 export { DEFAULT_RELIABILITY_SETTINGS } from './defaults';
 
-/** How long a model stays "open circuit" after it exhausted its overload retries. */
-const CIRCUIT_OPEN_MS = 3 * 60 * 1000;
+/** How long a single-model chain stays "open circuit" after exhausting its overload retries. */
+const CIRCUIT_OPEN_MS = 90_000;
+/** How long a model rests on 503 overload when fallback models are available. */
+const FALLBACK_MODEL_REST_MS = 30_000;
 /** Base delays for overload/network retries; the n-th retry uses BACKOFF_STEPS_MS[n-1] (+ jitter). */
 const BACKOFF_STEPS_MS = [8_000, 20_000, 45_000, 90_000, 120_000];
 /** Timeouts are expensive (the request may still have been billed), so retry them at most once. */
@@ -24,7 +26,11 @@ export class AiQuotaExhaustedError extends Error {
 }
 
 export class AiUnavailableError extends Error {
-	constructor(message: string, readonly status: number | null = 503) {
+	constructor(
+		message: string,
+		readonly status: number | null = 503,
+		readonly retryAfterMs?: number,
+	) {
 		super(message);
 		this.name = 'AiUnavailableError';
 	}
@@ -144,7 +150,11 @@ export class ReliableProvider implements AIModelProvider {
 		this.label = model.displayName || model.name;
 	}
 
-	async summarizeVideo(prompt: string, signal?: AbortSignal): Promise<string> {
+	async summarizeVideo(
+		prompt: string,
+		signal?: AbortSignal,
+		attachments?: AiBinaryAttachment[],
+	): Promise<string> {
 		const cacheKey = this.options.cacheResponses
 			? ResponseCache.keyFor({
 				providerType: this.model.provider.type,
@@ -152,6 +162,7 @@ export class ReliableProvider implements AIModelProvider {
 				model: this.model.name,
 				temperature: this.temperature,
 				prompt,
+				attachments,
 			})
 			: null;
 		if (cacheKey) {
@@ -185,6 +196,7 @@ export class ReliableProvider implements AIModelProvider {
 					throw new AiUnavailableError(
 						`${this.label}: every API key is rate limited for the next ${formatDuration(pick.waitMs)}. ${this.options.hasFallback ? 'Switching model.' : 'Try again shortly, add keys, or raise "Max wait for rate limits".'}`,
 						429,
+						pick.waitMs,
 					);
 				}
 				this.status(`${this.label} rate limited — waiting ${formatDuration(pick.waitMs)}…`);
@@ -204,7 +216,9 @@ export class ReliableProvider implements AIModelProvider {
 					this.temperature,
 					this.requestTimeoutMs,
 				);
-				const text = await provider.summarizeVideo(prompt, signal);
+				const text = attachments && attachments.length > 0
+					? await provider.summarizeVideo(prompt, signal, attachments)
+					: await provider.summarizeVideo(prompt, signal);
 				this.health.markSuccess(pick.key, this.modelKey);
 				if (cacheKey) {
 					this.cache.set(cacheKey, text);
@@ -247,15 +261,18 @@ export class ReliableProvider implements AIModelProvider {
 					case 'overloaded':
 					case 'network': {
 						const consecutive = this.health.markOverloaded(this.modelKey);
-						/* With a fallback model available, switch right away instead of spending retries. */
+						/* With a fallback model available, rest this model briefly (30s) and switch right away. */
 						const allowed = this.options.hasFallback ? 0 : maxRetries;
 						if (transientRetries >= allowed) {
-							if (consecutive >= 2) {
+							if (this.options.hasFallback) {
+								this.health.openCircuit(this.modelKey, FALLBACK_MODEL_REST_MS);
+							} else if (consecutive >= 2) {
 								this.health.openCircuit(this.modelKey, CIRCUIT_OPEN_MS);
 							}
 							throw new AiUnavailableError(
 								`${this.label} is unavailable (${analysis.reason}) after ${transientRetries + 1} attempt${transientRetries === 0 ? '' : 's'}. ${getErrorMessage(error)}`,
 								analysis.status,
+								analysis.retryAfterMs ?? FALLBACK_MODEL_REST_MS,
 							);
 						}
 						transientRetries++;
@@ -284,6 +301,7 @@ export class ReliableProvider implements AIModelProvider {
 			throw new AiUnavailableError(
 				`${this.label} was overloaded moments ago; skipping it for ${formatDuration(openFor)}.`,
 				503,
+				openFor,
 			);
 		}
 		this.status(`${this.label} is overloaded — pausing ${formatDuration(openFor)} before trying again…`);

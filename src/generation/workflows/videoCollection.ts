@@ -1,6 +1,6 @@
 import { Notice } from 'obsidian';
 import { getTemplate } from '../../ai/templates/registry';
-import { isAbortError } from '../../queue/progress';
+import { isAbortError, isCollectionItemCanceledError } from '../../queue/progress';
 import { renderVideoCollectionNote } from '../../rendering/videoCollectionNote';
 import type {
 	CollectionItemResult,
@@ -15,6 +15,7 @@ import { INSERT_AT_CARET_REQUIRES_NOTE } from '../constants';
 import type { EffectiveGenerationOptions } from '../effectiveOptions';
 import { fetchTranscriptForUrl, fetchVideoDataForUrl } from '../fetch';
 import { buildCombinedCollectionBaseName, buildPerVideoBaseName } from '../noteNaming';
+import { mergeContextFileRefs } from '../contextFiles';
 import { isQuotaExhaustedError } from '../../ai/reliability/reliableProvider';
 import {
 	appendCanceledEntries,
@@ -73,6 +74,22 @@ function filterSelectedEntries<T extends VideoCollectionResponse>(collection: T,
 
 const QUOTA_STOP_REASON = 'Skipped: AI quota is used up for today, so no further requests were sent.';
 
+function collectionItemKey(entry: Pick<VideoCollectionEntry, 'videoId' | 'position' | 'url'>): string {
+	return entry.videoId || `${entry.position}:${entry.url}`;
+}
+
+function finishRemainingItems(
+	context: GenerationWorkflowContext,
+	entries: VideoCollectionEntry[],
+	startIndex: number,
+	status: 'canceled' | 'skipped',
+	reason: string,
+): void {
+	for (let i = startIndex; i < entries.length; i += 1) {
+		context.collectionControls?.finishCollectionItem(collectionItemKey(entries[i]), { status, reason });
+	}
+}
+
 function collectionLabel(collection: VideoCollectionResponse, capitalize = false): string {
 	const label = 'channelId' in collection ? 'channel' : 'playlist';
 	return capitalize ? `${label[0].toUpperCase()}${label.slice(1)}` : label;
@@ -120,7 +137,13 @@ async function fetchCombinedCollectionTranscripts(
 	effectiveOptions: EffectiveGenerationOptions,
 	progressState: ProgressState,
 	signal: AbortSignal,
-	onTranscript?: (transcript: TranscriptResponse, entry: VideoCollectionEntry, index: number) => Promise<void>,
+	onTranscript?: (
+		transcript: TranscriptResponse,
+		entry: VideoCollectionEntry,
+		index: number,
+		itemSignal: AbortSignal,
+		itemKey: string,
+	) => Promise<void>,
 ): Promise<CombinedCollectionTranscripts> {
 	const transcripts: TranscriptResponse[] = [];
 	const reportEntries: CollectionItemResult[] = [];
@@ -128,43 +151,85 @@ async function fetchCombinedCollectionTranscripts(
 	for (const [index, entry] of collection.entries.entries()) {
 		if (signal.aborted) {
 			appendCanceledEntries(collection.entries, reportEntries, index);
+			finishRemainingItems(context, collection.entries, index, 'canceled', 'Generation canceled by user.');
 			break;
 		}
 
+		const itemKey = collectionItemKey(entry);
+		const itemSignal = context.collectionControls?.startCollectionItem(itemKey);
+		if (context.collectionControls && itemSignal === null) {
+			if (signal.aborted) {
+				appendCanceledEntries(collection.entries, reportEntries, index);
+				finishRemainingItems(context, collection.entries, index, 'canceled', 'Generation canceled by user.');
+				break;
+			}
+			reportEntries.push(buildCollectionReportEntry(entry, 'canceled', { reason: 'Canceled by user.' }));
+			continue;
+		}
+		const effectiveSignal = itemSignal ?? signal;
+
 		try {
+			context.collectionControls?.updateCollectionItem(itemKey, { stage: 'Fetching transcript…' });
 			if (!targetInfo.isAppendMode) {
 				await context.targets.showProgress(targetInfo.target, entry.url, `Fetching transcript ${index + 1}/${collection.entries.length}…`, progressState);
 			}
 			context.onStatusBar(`Fetching ${collectionLabel(collection)} transcript ${index + 1}/${collection.entries.length}…`);
 			const transcriptResult = await fetchTranscriptForUrl(
-				context.youtubeService, entry.url, effectiveOptions, signal, context.localTranscripts, { title: entry.title },
+				context.youtubeService, entry.url, effectiveOptions, effectiveSignal, context.localTranscripts, { title: entry.title },
 			);
 			const transcript = withCollectionTitle(transcriptResult.transcript, collection, effectiveOptions);
 
-			await onTranscript?.(transcript, entry, index);
+			await onTranscript?.(transcript, entry, index, effectiveSignal, itemKey);
 			transcripts.push(transcript);
 			reportEntries.push(buildCollectionReportEntry(entry, 'completed', {
 				title: transcript.title,
 				transcriptLanguageCode: transcriptResult.languageCode,
 			}));
+			context.collectionControls?.finishCollectionItem(itemKey, {
+				status: 'completed',
+				title: transcript.title,
+			});
 		} catch (error) {
+			if (isCollectionItemCanceledError(error, effectiveSignal, signal)) {
+				reportEntries.push(buildCollectionReportEntry(entry, 'canceled', { reason: 'Canceled by user.' }));
+				context.collectionControls?.finishCollectionItem(itemKey, {
+					status: 'canceled',
+					reason: 'Canceled by user.',
+				});
+				continue;
+			}
 			const classified = classifyCollectionEntryError(error, effectiveOptions, signal);
 			if (classified.kind === 'cancel') {
 				reportEntries.push(buildCollectionReportEntry(entry, 'canceled', { reason: classified.message }));
+				context.collectionControls?.finishCollectionItem(itemKey, {
+					status: 'canceled',
+					reason: classified.message,
+				});
 				appendCanceledEntries(collection.entries, reportEntries, index + 1);
+				finishRemainingItems(context, collection.entries, index + 1, 'canceled', 'Generation canceled by user.');
 				break;
 			}
 			if (classified.kind === 'transcript-fail') {
+				context.collectionControls?.finishCollectionItem(itemKey, {
+					status: 'failed',
+					reason: classified.message,
+				});
 				throw error;
 			}
+			const outcome = classified.kind === 'transcript-skip' ? 'skipped' : 'failed';
 			reportEntries.push(buildCollectionReportEntry(
 				entry,
-				classified.kind === 'transcript-skip' ? 'skipped' : 'failed',
+				outcome,
 				{ reason: classified.message },
 			));
+			context.collectionControls?.finishCollectionItem(itemKey, {
+				status: outcome,
+				reason: classified.message,
+			});
 			if (isQuotaExhaustedError(error)) {
 				new Notice(classified.message);
 				appendSkippedEntries(collection.entries, reportEntries, index + 1, QUOTA_STOP_REASON);
+				finishRemainingItems(context, collection.entries, index + 1, 'skipped', QUOTA_STOP_REASON);
 				break;
 			}
 		}
@@ -239,6 +304,12 @@ async function generateCombinedMetadataCollectionNote(
 	const notePath = await writeCombinedNote(context, targetInfo, content, progressState);
 
 	const entries = collection.entries.map((entry) => buildCollectionReportEntry(entry, 'completed', { notePath }));
+	for (const entry of collection.entries) {
+		context.collectionControls?.finishCollectionItem(collectionItemKey(entry), {
+			status: 'completed',
+			notePath,
+		});
+	}
 	new Notice(`${collectionLabel(collection, true)} metadata note generated (${entries.length} completed).`);
 	return { notePath, entries, warnings };
 }
@@ -319,7 +390,10 @@ async function generateCombinedCollectionNote(
 		effectiveOptions,
 		progressState,
 		signal,
-		async (transcript, entry, index) => {
+		async (transcript, entry, index, itemSignal, itemKey) => {
+			context.collectionControls?.updateCollectionItem(itemKey, {
+				stage: generateSummary ? 'Generating summary…' : 'Extracting add-ons…',
+			});
 			if (!targetInfo.isAppendMode) {
 				await context.targets.showProgress(
 					targetInfo.target,
@@ -333,8 +407,20 @@ async function generateCombinedCollectionNote(
 			context.onStatusBar(generateSummary
 				? `Summarizing ${collectionLabel(collection)} video ${index + 1}/${collection.entries.length}…`
 				: `Extracting ${collectionLabel(collection)} add-ons ${index + 1}/${collection.entries.length}…`);
+			const mergedContextFiles = mergeContextFileRefs(
+				effectiveOptions.contextFiles,
+				effectiveOptions.perVideoContextFiles?.[entry.videoId],
+			);
 			const aiResult = await generateAiText(
-				context, aiContext, transcript, entry.url, targetInfo.target, progressState, signal, generateSummary,
+				context,
+				aiContext,
+				transcript,
+				entry.url,
+				targetInfo.target,
+				progressState,
+				itemSignal,
+				generateSummary,
+				mergedContextFiles,
 			);
 
 			aiWarnings.push(...aiResult.warnings);
@@ -370,6 +456,11 @@ async function generateCombinedCollectionNote(
 				? aiContext.promptService.buildCollectionSynthesisPrompt(collectionWithTranscripts, videoSummaries)
 				: aiContext.promptService.buildCollectionAddonsSynthesisPrompt(collectionWithTranscripts, videoSummaries),
 			signal,
+			{
+				app: context.app,
+				contextFiles: effectiveOptions.contextFiles,
+				extractPdfText: context.extractPdfText,
+			},
 		);
 		summary = synthesis.text;
 		aiWarnings.push(...synthesis.warnings);
@@ -416,13 +507,30 @@ async function generatePerVideoCollectionNotes(
 	for (const [index, entry] of collection.entries.entries()) {
 		if (signal.aborted) {
 			appendCanceledEntries(collection.entries, reportEntries, index);
+			finishRemainingItems(context, collection.entries, index, 'canceled', 'Generation canceled by user.');
 			break;
 		}
+
+		const itemKey = collectionItemKey(entry);
+		const itemSignal = context.collectionControls?.startCollectionItem(itemKey);
+		if (context.collectionControls && itemSignal === null) {
+			if (signal.aborted) {
+				appendCanceledEntries(collection.entries, reportEntries, index);
+				finishRemainingItems(context, collection.entries, index, 'canceled', 'Generation canceled by user.');
+				break;
+			}
+			reportEntries.push(buildCollectionReportEntry(entry, 'canceled', { reason: 'Canceled by user.' }));
+			continue;
+		}
+		const effectiveSignal = itemSignal ?? signal;
 
 		let target: NoteInsertionTarget | null = null;
 		let titleToRenameTo: string | null = null;
 
 		try {
+			context.collectionControls?.updateCollectionItem(itemKey, {
+				stage: metadataOnly ? 'Fetching metadata…' : 'Fetching transcript…',
+			});
 			if (effectiveOptions.noteDestinationMode === 'current-note' && index === 0) {
 				if (!initialTarget) {
 					throw new Error(INSERT_AT_CARET_REQUIRES_NOTE);
@@ -435,7 +543,7 @@ async function generatePerVideoCollectionNotes(
 				? `Fetching ${collectionLabel(collection)} video metadata ${index + 1}/${collection.entries.length}…`
 				: `Fetching ${collectionLabel(collection)} transcript ${index + 1}/${collection.entries.length}…`);
 			const videoData = await fetchVideoDataForUrl(
-				context.youtubeService, entry.url, effectiveOptions, signal, context.localTranscripts, { title: entry.title },
+				context.youtubeService, entry.url, effectiveOptions, effectiveSignal, context.localTranscripts, { title: entry.title },
 			);
 			const transcript = withCollectionTitle(videoData.transcript, collection, effectiveOptions);
 
@@ -454,8 +562,19 @@ async function generatePerVideoCollectionNotes(
 				titleToRenameTo = transcript.title;
 			}
 
+			context.collectionControls?.updateCollectionItem(itemKey, {
+				title: transcript.title,
+				stage: aiContext ? 'Generating AI content…' : 'Rendering note…',
+			});
+			const mergedContextFiles = mergeContextFileRefs(
+				effectiveOptions.contextFiles,
+				effectiveOptions.perVideoContextFiles?.[entry.videoId],
+			);
+			const videoOptions = mergedContextFiles.length > 0
+				? { ...effectiveOptions, contextFiles: mergedContextFiles }
+				: effectiveOptions;
 			const videoWarnings = await generateSingleVideoToTarget(
-				context, entry.url, target, transcript, effectiveOptions, aiContext, progressState, titleToRenameTo, signal,
+				context, entry.url, target, transcript, videoOptions, aiContext, progressState, titleToRenameTo, effectiveSignal,
 			);
 
 			reportEntries.push(buildCollectionReportEntry(entry, 'completed', {
@@ -464,27 +583,56 @@ async function generatePerVideoCollectionNotes(
 				notePath: target.file.path,
 				warnings: videoWarnings.length > 0 ? videoWarnings : undefined,
 			}));
+			context.collectionControls?.finishCollectionItem(itemKey, {
+				status: 'completed',
+				title: transcript.title,
+				notePath: target.file.path,
+			});
 		} catch (error) {
+			if (isCollectionItemCanceledError(error, effectiveSignal, signal)) {
+				await context.targets.deleteTargetIfDisposable(target);
+				reportEntries.push(buildCollectionReportEntry(entry, 'canceled', { reason: 'Canceled by user.' }));
+				context.collectionControls?.finishCollectionItem(itemKey, {
+					status: 'canceled',
+					reason: 'Canceled by user.',
+				});
+				continue;
+			}
 			const classified = classifyCollectionEntryError(error, effectiveOptions, signal);
 			if (classified.kind === 'cancel') {
 				await context.targets.deleteTargetIfDisposable(target);
 				reportEntries.push(buildCollectionReportEntry(entry, 'canceled', { reason: classified.message }));
+				context.collectionControls?.finishCollectionItem(itemKey, {
+					status: 'canceled',
+					reason: classified.message,
+				});
 				appendCanceledEntries(collection.entries, reportEntries, index + 1);
+				finishRemainingItems(context, collection.entries, index + 1, 'canceled', 'Generation canceled by user.');
 				break;
 			}
 			await context.targets.deleteTargetIfDisposable(target);
 			if (classified.kind === 'transcript-fail') {
+				context.collectionControls?.finishCollectionItem(itemKey, {
+					status: 'failed',
+					reason: classified.message,
+				});
 				throw error;
 			}
+			const outcome = classified.kind === 'transcript-skip' ? 'skipped' : 'failed';
 			reportEntries.push(buildCollectionReportEntry(
 				entry,
-				classified.kind === 'transcript-skip' ? 'skipped' : 'failed',
+				outcome,
 				{ reason: classified.message },
 			));
+			context.collectionControls?.finishCollectionItem(itemKey, {
+				status: outcome,
+				reason: classified.message,
+			});
 			if (isQuotaExhaustedError(error)) {
 				/* Stop the playlist: every remaining video would fail the same way. */
 				new Notice(classified.message);
 				appendSkippedEntries(collection.entries, reportEntries, index + 1, QUOTA_STOP_REASON);
+				finishRemainingItems(context, collection.entries, index + 1, 'skipped', QUOTA_STOP_REASON);
 				break;
 			}
 		}
@@ -524,6 +672,17 @@ async function generateVideoCollectionNotes(
 	context.onStatusBar(`Fetching ${kind}…`);
 	new Notice(`Fetching ${kind} videos…`);
 	const collection = filterSelectedEntries(await fetchCollection(), effectiveOptions);
+	context.collectionControls?.setCollectionItems(
+		collection.entries.map((entry) => ({
+			key: collectionItemKey(entry),
+			videoId: entry.videoId,
+			title: entry.title,
+			url: entry.url,
+			position: entry.position,
+			...('contentType' in entry ? { contentType: entry.contentType } : {}),
+			status: 'queued',
+		})),
+	);
 
 	if (effectiveOptions.noteDestinationMode === 'folder') {
 		await context.targets.ensureFolderExists(effectiveOptions.noteDestinationFolder ?? '');

@@ -1,4 +1,5 @@
 import { DEFAULT_OPENAI_COMPATIBLE_URL } from '../../defaults';
+import type { AiBinaryAttachment } from '../../types';
 import { AbstractProvider } from './base';
 import { requestUrlJson } from './requestUrlJson';
 
@@ -20,7 +21,7 @@ interface ChatCompletionResponse {
 
 interface ChatCompletionRequest {
 	model: string;
-	messages: Array<{ role: string; content: string }>;
+	messages: Array<{ role: string; content: unknown }>;
 	temperature?: number;
 	stream?: boolean;
 	[key: string]: unknown;
@@ -47,10 +48,24 @@ export class OpenAIProvider extends AbstractProvider {
 		).replace(/\/+$/, '');
 	}
 
-	protected async requestCompletion(prompt: string, signal?: AbortSignal): Promise<{ text: string; truncated: boolean }> {
+	protected async requestCompletion(
+		prompt: string,
+		signal?: AbortSignal,
+		attachments?: AiBinaryAttachment[],
+	): Promise<{ text: string; truncated: boolean }> {
+		const imageAttachments = (attachments ?? []).filter((att) => att.kind === 'image');
+		const content: unknown = imageAttachments.length > 0
+			? [
+				...imageAttachments.map((att) => ({
+					type: 'image_url',
+					image_url: { url: `data:${att.mimeType};base64,${att.base64Data}` },
+				})),
+				{ type: 'text', text: prompt },
+			]
+			: prompt;
 		const request: ChatCompletionRequest = {
 			model: this.model,
-			messages: [{ role: 'user', content: prompt }],
+			messages: [{ role: 'user', content }],
 			temperature: this.temperature,
 			stream: false,
 		};

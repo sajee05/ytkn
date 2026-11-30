@@ -306,4 +306,44 @@ describe('playlist workflow', () => {
 		expect(context.youtubeService.fetchTranscript).toHaveBeenCalledOnce();
 		expect(context.targets.finalizeTargetNote).not.toHaveBeenCalled();
 	});
+
+	it('cancels only a single playlist video when canceled individually and continues remaining videos', async () => {
+		const context = makeContext();
+		let itemController: AbortController | null = null;
+		const finished: Array<{ key: string; status: string }> = [];
+		context.collectionControls = {
+			setCollectionItems: vi.fn(),
+			startCollectionItem: vi.fn((key: string) => {
+				itemController = new AbortController();
+				if (key === 'one') {
+					itemController.abort(Object.assign(new Error('Video canceled'), { name: 'AbortError', isCollectionItemCancel: true }));
+				}
+				return itemController.signal;
+			}),
+			updateCollectionItem: vi.fn(),
+			finishCollectionItem: vi.fn((key: string, patch) => {
+				finished.push({ key, status: String(patch.status) });
+			}),
+		};
+		vi.mocked(context.youtubeService.fetchTranscript).mockImplementation(async (url: string, _opts?: any, sig?: AbortSignal) => {
+			if (sig?.aborted) throw sig.reason;
+			return { transcript: makeTranscript(url), languageCode: 'en' };
+		});
+
+		const result = await generatePlaylistNotes(
+			context,
+			playlist.url,
+			null,
+			makeOptions({ playlistMode: 'per-video', transcriptMode: 'readable' }),
+			null,
+			{ target: null, url: playlist.url, hasProgressContent: false },
+			new AbortController().signal,
+		);
+
+		expect(result.entries.map((e) => e.outcome)).toEqual(['canceled', 'completed']);
+		expect(finished).toEqual([
+			{ key: 'one', status: 'canceled' },
+			{ key: 'two', status: 'completed' },
+		]);
+	});
 });

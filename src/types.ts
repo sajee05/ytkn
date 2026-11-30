@@ -162,6 +162,38 @@ export interface PluginSettings {
 	validateModelId(modelId: string): boolean;
 }
 
+export type ContextFileKind = 'text' | 'pdf' | 'image';
+
+export interface ContextFileRef {
+	id: string;
+	name: string;
+	source: 'vault' | 'local';
+	/** Vault-relative path when source === 'vault'. */
+	vaultPath?: string;
+	mimeType: string;
+	sizeBytes: number;
+	kind: ContextFileKind;
+	/** Text payload for local text files (or pre-extracted text). */
+	textContent?: string;
+	/** Base64 payload for local binary files (PDF / image). */
+	base64Data?: string;
+}
+
+export interface AiBinaryAttachment {
+	name: string;
+	mimeType: string;
+	base64Data: string;
+	sizeBytes: number;
+	kind: 'pdf' | 'image';
+}
+
+export interface PreselectedPlaylistEntry {
+	videoId: string;
+	title: string;
+	url: string;
+	position: number;
+}
+
 export interface GenerationOptions {
 	useAi?: boolean;
 	generateAiSummary?: boolean;
@@ -199,10 +231,16 @@ export interface GenerationOptions {
 	appendPlaylistNameToTitles?: boolean;
 	/** Playlist ID → video IDs chosen in the playlist picker. Playlists not listed run in full. */
 	selectedVideoIds?: Record<string, string[]>;
+	/** Playlist ID → pre-selected entry metadata for immediate queue display. */
+	preselectedPlaylistEntries?: Record<string, PreselectedPlaylistEntry[]>;
+	/** Context files applied to single videos or shared across all videos in a playlist/channel. */
+	contextFiles?: ContextFileRef[];
+	/** Video ID → per-video context files chosen in the playlist picker. */
+	perVideoContextFiles?: Record<string, ContextFileRef[]>;
 }
 
 export interface AIModelProvider {
-	summarizeVideo(prompt: string, signal?: AbortSignal): Promise<string>;
+	summarizeVideo(prompt: string, signal?: AbortSignal, attachments?: AiBinaryAttachment[]): Promise<string>;
 }
 
 export interface TranscriptLine {
@@ -325,6 +363,20 @@ export interface Template {
 }
 
 export type QueueRunOutcome = 'completed' | 'skipped' | 'failed' | 'canceled';
+export type CollectionItemStatus = QueueRunOutcome | 'queued' | 'running';
+
+export interface QueuedCollectionItem {
+	key: string;
+	videoId?: string;
+	title: string;
+	url: string;
+	position: number;
+	contentType?: ChannelContentType;
+	status: CollectionItemStatus;
+	stage?: string;
+	reason?: string;
+	notePath?: string;
+}
 
 export type QueueRunResult =
 	| {

@@ -48,6 +48,12 @@ import {
 } from '../shared/checkboxGroupControl';
 import { ModelPickerModal } from '../shared/modelPickerModal';
 import { buildModelId } from '../../modelId';
+import { mergeContextFileRefs } from '../../generation/contextFiles';
+import {
+	pickLocalContextFiles,
+	pickVaultContextFile,
+	renderContextFileChips,
+} from '../shared/contextFilesControl';
 
 export class GenerationOptionsModal extends Modal {
 	private state!: GenerationFormState;
@@ -69,6 +75,7 @@ export class GenerationOptionsModal extends Modal {
 	private preferredLangSettingEl?: HTMLElement;
 	private linkTimestampsSettingEl?: HTMLElement;
 	private additionalSectionsSettingEl?: HTMLElement;
+	private contextFilesWrapEl?: HTMLElement;
 	private aiSectionDividerEl?: HTMLElement;
 	private controlsAreaEl?: HTMLElement;
 	private frontmatterTagsSettingEl?: HTMLElement;
@@ -376,6 +383,7 @@ export class GenerationOptionsModal extends Modal {
 		manualSetting.settingEl.addClass('ytkn-control-row--textarea');
 
 		this.renderAdditionalSections(quickGrid);
+		this.renderContextFilesSection(quickGrid);
 
 		this.aiSectionDividerEl = quickGrid.createDiv({ cls: 'ytkn-modal__quick-divider' });
 
@@ -450,6 +458,43 @@ export class GenerationOptionsModal extends Modal {
 		playlistSetting.settingEl.addClass('ytkn-modal__quick-full');
 
 		this.renderChannelControls(quickGrid);
+	}
+
+	private renderContextFilesSection(containerEl: HTMLElement): void {
+		const wrap = containerEl.createDiv({ cls: 'ytkn-context-files ytkn-modal__quick-full' });
+		this.contextFilesWrapEl = wrap;
+
+		const setting = new Setting(wrap)
+			.setName('Context files (optional)')
+			.setDesc('Attach extra files (pdf, markdown, text, or images) sent with each transcript. For playlists, you can also attach files per video in the next step.')
+			.addButton((btn) =>
+				btn.setButtonText('From vault').onClick(() => {
+					void pickVaultContextFile(this.app).then((ref) => {
+						if (!ref) return;
+						this.state.contextFiles = mergeContextFileRefs(this.state.contextFiles, [ref]);
+						refreshChips();
+					});
+				}),
+			)
+			.addButton((btn) =>
+				btn.setButtonText('From computer').onClick(() => {
+					void pickLocalContextFiles().then((refs) => {
+						if (refs.length === 0) return;
+						this.state.contextFiles = mergeContextFileRefs(this.state.contextFiles, refs);
+						refreshChips();
+					});
+				}),
+			);
+		setting.settingEl.addClass('ytkn-context-files__setting');
+
+		const chipsEl = wrap.createDiv({ cls: 'ytkn-context-files__chips' });
+		const refreshChips = (): void => {
+			renderContextFileChips(chipsEl, this.state.contextFiles, (id) => {
+				this.state.contextFiles = this.state.contextFiles.filter((item) => item.id !== id);
+				refreshChips();
+			});
+		};
+		refreshChips();
 	}
 
 	private renderAdditionalSections(containerEl: HTMLElement): void {
@@ -860,6 +905,7 @@ export class GenerationOptionsModal extends Modal {
 		this.aiSummarySettingEl?.toggle(this.state.useAi);
 		this.instructionSettingEl?.toggle(showSummaryControls);
 		this.additionalSectionsSettingEl?.toggle(this.state.useAi);
+		this.contextFilesWrapEl?.toggle(this.state.useAi);
 		this.aiSectionDividerEl?.toggle(this.state.useAi);
 		this.aiModelGroupEl?.toggle(this.state.useAi);
 		this.generationParametersGroupEl?.toggle(this.state.useAi);

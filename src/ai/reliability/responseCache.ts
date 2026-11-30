@@ -1,3 +1,4 @@
+import type { AiBinaryAttachment } from '../../types';
 import { fingerprintKey } from './keyHealth';
 
 /**
@@ -25,7 +26,17 @@ export class ResponseCache {
 		private now: () => number = () => Date.now(),
 	) { }
 
-	static keyFor(parts: { providerType: string; providerUrl?: string; model: string; temperature: number; prompt: string }): string {
+	static keyFor(parts: {
+		providerType: string;
+		providerUrl?: string;
+		model: string;
+		temperature: number;
+		prompt: string;
+		attachments?: AiBinaryAttachment[];
+	}): string {
+		const attachmentKey = (parts.attachments ?? [])
+			.map((att) => `${att.name}:${att.mimeType}:${att.sizeBytes}:${fingerprintKey(att.base64Data)}`)
+			.join(',');
 		return [
 			parts.providerType,
 			parts.providerUrl ?? '',
@@ -34,6 +45,7 @@ export class ResponseCache {
 			parts.prompt.length,
 			fingerprintKey(parts.prompt),
 			fingerprintKey(parts.prompt.slice(Math.floor(parts.prompt.length / 2))),
+			attachmentKey,
 		].join('|');
 	}
 

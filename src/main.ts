@@ -98,7 +98,7 @@ export class YTKN extends Plugin {
 			this.localTranscripts,
 		);
 		this.runQueue = new RunQueueService({
-			executeRun: (run, signal) => this.generationService.executeRun(run, signal),
+			executeRun: (run, signal, controls) => this.generationService.executeRun(run, signal, controls),
 			resolveTitle: (run, signal) => this.generationService.resolveTitle(run, signal),
 			persistBatchReport: (batch, report) => this.generationService.persistBatchReport(batch, report),
 			onBatchFinalized: (batch) => this.generationService.onBatchFinalized(batch),
@@ -277,6 +277,10 @@ export class YTKN extends Plugin {
 
 		const existing = this.collectExistingNotes();
 		const selectedVideoIds: Record<string, string[]> = { ...options.selectedVideoIds };
+		const preselectedPlaylistEntries: Record<string, Array<{ videoId: string; title: string; url: string; position: number }>> = {
+			...options.preselectedPlaylistEntries,
+		};
+		const perVideoContextFiles = { ...options.perVideoContextFiles };
 		const useLocal = options.useLocalTranscripts ?? outputDefaults.useLocalTranscripts;
 		const localFolder = options.localTranscriptsPath ?? outputDefaults.localTranscriptsPath;
 		const appendName = options.appendPlaylistNameToTitles ?? outputDefaults.appendPlaylistNameToTitles;
@@ -299,16 +303,34 @@ export class YTKN extends Plugin {
 						&& Boolean(this.localTranscripts.findFile(localFolder, entry.videoId, entry.title)),
 				};
 			});
-			const chosen = await pickPlaylistVideos(this.app, playlist.title, entries);
+			const chosen = await pickPlaylistVideos(this.app, playlist.title, entries, {
+				allowContextFiles: options.useAi ?? outputDefaults.useAi,
+				sharedContextFilesCount: options.contextFiles?.length ?? 0,
+			});
 			if (!chosen) {
 				return null;
 			}
-			if (chosen.length < entries.length) {
-				selectedVideoIds[playlistId] = chosen;
+			const chosenSet = new Set(chosen.selectedIds);
+			preselectedPlaylistEntries[playlistId] = playlist.entries
+				.filter((entry) => chosenSet.has(entry.videoId))
+				.map((entry) => ({
+					videoId: entry.videoId,
+					title: entry.title,
+					url: entry.url,
+					position: entry.position,
+				}));
+			if (chosen.selectedIds.length < entries.length) {
+				selectedVideoIds[playlistId] = chosen.selectedIds;
 			}
+			Object.assign(perVideoContextFiles, chosen.perVideoContextFiles);
 		}
 
-		return Object.keys(selectedVideoIds).length > 0 ? { ...options, selectedVideoIds } : options;
+		return {
+			...options,
+			...(Object.keys(selectedVideoIds).length > 0 ? { selectedVideoIds } : {}),
+			...(Object.keys(preselectedPlaylistEntries).length > 0 ? { preselectedPlaylistEntries } : {}),
+			...(Object.keys(perVideoContextFiles).length > 0 ? { perVideoContextFiles } : {}),
+		};
 	}
 
 	private collectExistingNotes(): { videoIds: Set<string>; basenames: Set<string> } {

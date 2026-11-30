@@ -1,7 +1,14 @@
-import type { BatchReport, GenerationOptions, QueueRunOutcome, QueueRunResult, ReportLocation } from '../types';
+import type {
+	BatchReport,
+	GenerationOptions,
+	QueuedCollectionItem,
+	QueueRunOutcome,
+	QueueRunResult,
+	ReportLocation,
+} from '../types';
 import { createJobId, getErrorMessage } from '../utils';
-import { classifyVideoContentType, extractChannelRef } from '../youtube/urls';
-import { isAbortError } from './progress';
+import { classifyVideoContentType, extractPlaylistId, extractChannelRef } from '../youtube/urls';
+import { CollectionItemCanceledError, isAbortError } from './progress';
 import { log } from '../logging/logger';
 
 type QueuedRunKind = 'video' | 'playlist' | 'channel';
@@ -24,6 +31,14 @@ export interface QueuedRun {
 	displayTitle: string;
 	options: GenerationOptions;
 	initialTargetRef: QueuedRunInsertionTargetRef | null;
+	collectionItems?: QueuedCollectionItem[];
+}
+
+export interface RunExecutionControls {
+	setCollectionItems(items: QueuedCollectionItem[]): void;
+	startCollectionItem(itemKey: string): AbortSignal | null;
+	updateCollectionItem(itemKey: string, patch: Partial<QueuedCollectionItem>): void;
+	finishCollectionItem(itemKey: string, patch: Partial<QueuedCollectionItem>): void;
 }
 
 export interface BatchTargetPolicy {
@@ -60,6 +75,7 @@ export type RunQueueEvent =
 	| { type: 'enqueued'; run: QueuedRun }
 	| { type: 'started'; run: QueuedRun }
 	| { type: 'title-resolved'; run: QueuedRun }
+	| { type: 'collection-updated'; runId: string }
 	| { type: 'finished'; run: QueuedRun }
 	| { type: 'removed'; runId: string }
 	| { type: 'cleared' };
@@ -67,7 +83,7 @@ export type RunQueueEvent =
 type RunQueueListener = (event: RunQueueEvent) => void;
 
 export interface RunWorker {
-	executeRun(run: QueuedRun, signal: AbortSignal): Promise<QueueRunResult>;
+	executeRun(run: QueuedRun, signal: AbortSignal, controls?: RunExecutionControls): Promise<QueueRunResult>;
 	resolveTitle(run: QueuedRun, signal: AbortSignal): Promise<string>;
 	persistBatchReport(batch: RunBatch, report: BatchReport): Promise<void>;
 	onBatchFinalized?(batch: RunBatch): void;
@@ -181,7 +197,9 @@ export class RunQueueService {
 	private readonly batches = new Map<string, RunBatch>();
 	private readonly history: QueueRunResult[] = [];
 	private readonly listeners = new Set<RunQueueListener>();
+	private readonly canceledCollectionItemKeys = new Map<string, Set<string>>();
 	private current: { run: QueuedRun; controller: AbortController } | null = null;
+	private activeCollectionItem: { runId: string; itemKey: string; controller: AbortController; detachParentAbort: () => void } | null = null;
 	private workerActive = false;
 
 	constructor(private readonly worker: RunWorker) { }
@@ -224,6 +242,13 @@ export class RunQueueService {
 			const { url, kind } = input.urls[i];
 			const id = createJobId();
 			const ordinal = nextOrdinal();
+			const options = structuredClone(input.options);
+			const preselected = kind === 'playlist'
+				? (() => {
+					const playlistId = extractPlaylistId(url);
+					return playlistId ? options.preselectedPlaylistEntries?.[playlistId] : undefined;
+				})()
+				: undefined;
 			const run: QueuedRun = {
 				id,
 				ordinal,
@@ -231,8 +256,20 @@ export class RunQueueService {
 				url,
 				kind,
 				displayTitle: '',
-				options: structuredClone(input.options),
+				options,
 				initialTargetRef: input.targetPolicy.resolve(i),
+				...(preselected?.length
+					? {
+						collectionItems: preselected.map((entry) => ({
+							key: entry.videoId || `${entry.position}:${entry.url}`,
+							videoId: entry.videoId,
+							title: entry.title,
+							url: entry.url,
+							position: entry.position,
+							status: 'queued' as const,
+						})),
+					}
+					: {}),
 			};
 			run.displayTitle = buildUrlFallbackTitle(run);
 			batch.runIds.push(id);
@@ -267,6 +304,7 @@ export class RunQueueService {
 		const idx = this.queue.findIndex((r) => r.id === runId);
 		if (idx < 0) return;
 		const [removed] = this.queue.splice(idx, 1);
+		this.canceledCollectionItemKeys.delete(runId);
 		const entry = buildCanceledEntry(removed);
 		this.pushHistory(entry);
 		const batch = this.batches.get(removed.batchId);
@@ -279,12 +317,42 @@ export class RunQueueService {
 		this.emit({ type: 'removed', runId });
 	}
 
+	cancelCollectionItem(runId: string, itemKey: string): void {
+		const run = this.current?.run.id === runId
+			? this.current.run
+			: this.queue.find((candidate) => candidate.id === runId);
+		if (!run) {
+			return;
+		}
+
+		let canceledSet = this.canceledCollectionItemKeys.get(runId);
+		if (!canceledSet) {
+			canceledSet = new Set();
+			this.canceledCollectionItemKeys.set(runId, canceledSet);
+		}
+		canceledSet.add(itemKey);
+
+		if (this.activeCollectionItem?.runId === runId && this.activeCollectionItem.itemKey === itemKey) {
+			this.activeCollectionItem.controller.abort(new CollectionItemCanceledError());
+			return;
+		}
+
+		const item = run.collectionItems?.find((candidate) => candidate.key === itemKey);
+		if (item && item.status === 'queued') {
+			item.status = 'canceled';
+			item.stage = undefined;
+			item.reason = 'Canceled by user.';
+			this.emit({ type: 'collection-updated', runId });
+		}
+	}
+
 	cancelAll(): void {
 		const toCancel = this.current
 			? this.queue.slice(1)
 			: this.queue.slice();
 
 		for (const run of toCancel) {
+			this.canceledCollectionItemKeys.delete(run.id);
 			const entry = buildCanceledEntry(run);
 			this.pushHistory(entry);
 			const batch = this.batches.get(run.batchId);
@@ -324,9 +392,13 @@ export class RunQueueService {
 
 				let entry: QueueRunResult;
 				try {
-					entry = await this.worker.executeRun(run, controller.signal);
+					const controls = this.createExecutionControls(run, controller.signal);
+					entry = await this.worker.executeRun(run, controller.signal, controls);
 				} catch (error) {
 					entry = buildErrorEntry(run, error, controller.signal);
+				} finally {
+					this.clearActiveCollectionItem();
+					this.canceledCollectionItemKeys.delete(run.id);
 				}
 
 				this.queue.shift();
@@ -346,6 +418,79 @@ export class RunQueueService {
 		} finally {
 			this.workerActive = false;
 		}
+	}
+
+	private clearActiveCollectionItem(): void {
+		if (!this.activeCollectionItem) {
+			return;
+		}
+		this.activeCollectionItem.detachParentAbort();
+		this.activeCollectionItem = null;
+	}
+
+	private createExecutionControls(run: QueuedRun, parentSignal: AbortSignal): RunExecutionControls {
+		return {
+			setCollectionItems: (items: QueuedCollectionItem[]) => {
+				const canceledSet = this.canceledCollectionItemKeys.get(run.id);
+				run.collectionItems = items.map((item) => (
+					canceledSet?.has(item.key)
+						? { ...item, status: 'canceled', stage: undefined, reason: 'Canceled by user.' }
+						: { ...item }
+				));
+				this.emit({ type: 'collection-updated', runId: run.id });
+			},
+			startCollectionItem: (itemKey: string): AbortSignal | null => {
+				this.clearActiveCollectionItem();
+				if (parentSignal.aborted) {
+					return null;
+				}
+				const canceledSet = this.canceledCollectionItemKeys.get(run.id);
+				const item = run.collectionItems?.find((candidate) => candidate.key === itemKey);
+				if (canceledSet?.has(itemKey)) {
+					if (item) {
+						item.status = 'canceled';
+						item.stage = undefined;
+						item.reason = 'Canceled by user.';
+						this.emit({ type: 'collection-updated', runId: run.id });
+					}
+					return null;
+				}
+
+				const itemController = new AbortController();
+				const onParentAbort = (): void => {
+					itemController.abort(parentSignal.reason);
+				};
+				parentSignal.addEventListener('abort', onParentAbort, { once: true });
+				this.activeCollectionItem = {
+					runId: run.id,
+					itemKey,
+					controller: itemController,
+					detachParentAbort: () => parentSignal.removeEventListener('abort', onParentAbort),
+				};
+
+				if (item) {
+					item.status = 'running';
+					item.reason = undefined;
+					this.emit({ type: 'collection-updated', runId: run.id });
+				}
+				return itemController.signal;
+			},
+			updateCollectionItem: (itemKey: string, patch: Partial<QueuedCollectionItem>) => {
+				const item = run.collectionItems?.find((candidate) => candidate.key === itemKey);
+				if (!item) return;
+				Object.assign(item, patch);
+				this.emit({ type: 'collection-updated', runId: run.id });
+			},
+			finishCollectionItem: (itemKey: string, patch: Partial<QueuedCollectionItem>) => {
+				if (this.activeCollectionItem?.runId === run.id && this.activeCollectionItem.itemKey === itemKey) {
+					this.clearActiveCollectionItem();
+				}
+				const item = run.collectionItems?.find((candidate) => candidate.key === itemKey);
+				if (!item) return;
+				Object.assign(item, patch, { stage: undefined });
+				this.emit({ type: 'collection-updated', runId: run.id });
+			},
+		};
 	}
 
 	private allRunsTerminal(batch: RunBatch): boolean {

@@ -33,7 +33,17 @@ export async function generateSingleVideoToTarget(
 	const thumbnailUrl = transcript.thumbnailUrl ?? thumbnailUrlForQuality(transcript.videoId, 'medium');
 	const generateSummary = shouldGenerateAiSummary(effectiveOptions);
 	const aiResult = aiContext
-		? await generateAiText(context, aiContext, transcript, url, target, progressState, signal, generateSummary)
+		? await generateAiText(
+			context,
+			aiContext,
+			transcript,
+			url,
+			target,
+			progressState,
+			signal,
+			generateSummary,
+			effectiveOptions.contextFiles,
+		)
 		: null;
 
 	const template = generateSummary && effectiveOptions.instructionMode !== 'manual'

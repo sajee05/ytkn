@@ -1,5 +1,6 @@
 import type {
 	ChannelContentType,
+	ContextFileRef,
 	GenerationOptions,
 	InstructionMode,
 	InstructionTemplate,
@@ -76,6 +77,7 @@ export interface GenerationFormState {
 	temperature: string;
 	requestTimeoutSeconds: string;
 	controlValues: Record<string, string>;
+	contextFiles: ContextFileRef[];
 }
 
 export function seedTemplateControlValues(
@@ -153,5 +155,6 @@ export function buildGenerationFormState({
 		temperature: String(init.temperature ?? DEFAULT_TEMPERATURE),
 		requestTimeoutSeconds: String(init.requestTimeoutMs != null ? Math.round(init.requestTimeoutMs / 1000) : ''),
 		controlValues,
+		contextFiles: [...(init.contextFiles ?? [])],
 	};
 }

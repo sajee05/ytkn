@@ -13,7 +13,7 @@ import { classifyVideoContentType, extractPlaylistId, extractVideoId } from '../
 import { isAbortError } from '../queue/progress';
 import { renderBatchReport } from '../rendering/batchReport';
 import { getErrorMessage } from '../utils';
-import type { QueuedRun, RunBatch } from '../queue/runQueueService';
+import type { QueuedRun, RunBatch, RunExecutionControls } from '../queue/runQueueService';
 import { resolveEffectiveGenerationOptions, type EffectiveGenerationOptions } from './effectiveOptions';
 import { buildAiExecutionContext } from './aiPolicy';
 import { collectionRunOutcome } from './reportEntries';
@@ -37,7 +37,7 @@ export class GenerationService {
 		this.targets = new NoteTargetWriter(app, onStatusBar);
 	}
 
-	async executeRun(run: QueuedRun, signal: AbortSignal): Promise<QueueRunResult> {
+	async executeRun(run: QueuedRun, signal: AbortSignal, controls?: RunExecutionControls): Promise<QueueRunResult> {
 		const progressState: ProgressState = {
 			target: null,
 			url: run.url,
@@ -58,7 +58,7 @@ export class GenerationService {
 				effectiveOptions = { ...effectiveOptions, noteDestinationMode: 'append-to-active-note' };
 			}
 
-			const context = this.workflowContext(run, effectiveOptions);
+			const context = this.workflowContext(run, effectiveOptions, controls);
 
 			if (run.kind === 'channel') {
 				const { channel, notePath, entries, warnings } = await generateChannelNotes(
@@ -192,12 +192,18 @@ export class GenerationService {
 		target.finalized = true;
 	}
 
-	private workflowContext(run: QueuedRun, effectiveOptions: EffectiveGenerationOptions): GenerationWorkflowContext {
+	private workflowContext(
+		run: QueuedRun,
+		effectiveOptions: EffectiveGenerationOptions,
+		collectionControls?: RunExecutionControls,
+	): GenerationWorkflowContext {
 		return {
+			app: this.app,
 			youtubeService: this.youtubeService,
 			localTranscripts: this.localTranscripts,
 			targets: this.targets,
 			onStatusBar: this.onStatusBar,
+			collectionControls,
 			maybeOpenCreatedNote: async (target) => {
 				if (!effectiveOptions.openCreatedNote || effectiveOptions.noteDestinationMode !== 'folder') {
 					return;

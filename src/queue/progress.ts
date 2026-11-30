@@ -79,6 +79,32 @@ export function replaceMarkedContent(
 	return replaceRange(data, initialRange, content);
 }
 
+export class CollectionItemCanceledError extends Error {
+	readonly isCollectionItemCancel = true;
+
+	constructor(message = 'Video canceled by user.') {
+		super(message);
+		this.name = 'AbortError';
+	}
+}
+
+export function isCollectionItemCanceledError(
+	error: unknown,
+	itemSignal?: AbortSignal,
+	parentSignal?: AbortSignal,
+): boolean {
+	if (parentSignal?.aborted) {
+		return false;
+	}
+	if (error instanceof CollectionItemCanceledError) {
+		return true;
+	}
+	if (error && typeof error === 'object' && (error as { isCollectionItemCancel?: unknown }).isCollectionItemCancel === true) {
+		return true;
+	}
+	return Boolean(itemSignal?.aborted && !parentSignal?.aborted);
+}
+
 export function isAbortError(error: unknown, signal?: AbortSignal): boolean {
 	if (signal?.aborted) {
 		return true;

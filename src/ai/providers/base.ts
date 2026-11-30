@@ -1,5 +1,5 @@
 import { TRUNCATION_NOTICE } from '../../defaults';
-import type { AIModelProvider } from '../../types';
+import type { AIModelProvider, AiBinaryAttachment } from '../../types';
 import { normalizeRequestTimeoutMs } from './shared';
 
 export abstract class AbstractProvider implements AIModelProvider {
@@ -23,11 +23,19 @@ export abstract class AbstractProvider implements AIModelProvider {
 		return [];
 	}
 
-	protected abstract requestCompletion(prompt: string, signal?: AbortSignal): Promise<{ text: string; truncated: boolean }>;
+	protected abstract requestCompletion(
+		prompt: string,
+		signal?: AbortSignal,
+		attachments?: AiBinaryAttachment[],
+	): Promise<{ text: string; truncated: boolean }>;
 
-	async summarizeVideo(prompt: string, signal?: AbortSignal): Promise<string> {
+	async summarizeVideo(
+		prompt: string,
+		signal?: AbortSignal,
+		attachments?: AiBinaryAttachment[],
+	): Promise<string> {
 		try {
-			const { text, truncated } = await this.requestCompletion(prompt, signal);
+			const { text, truncated } = await this.requestCompletion(prompt, signal, attachments);
 			return truncated ? text + TRUNCATION_NOTICE : text;
 		} catch (error) {
 			console.error(`Error generating summary with ${this.providerName}:`, error, ...this.getErrorContext());

@@ -1,4 +1,5 @@
 import { DEFAULT_ANTHROPIC_MAX_TOKENS } from '../../defaults';
+import type { AiBinaryAttachment } from '../../types';
 import { AbstractProvider } from './base';
 import { requestUrlJson } from './requestUrlJson';
 
@@ -26,7 +27,27 @@ export class AnthropicProvider extends AbstractProvider {
 		super(model, temperature, requestTimeoutMs);
 	}
 
-	protected async requestCompletion(prompt: string, signal?: AbortSignal): Promise<{ text: string; truncated: boolean }> {
+	protected async requestCompletion(
+		prompt: string,
+		signal?: AbortSignal,
+		attachments?: AiBinaryAttachment[],
+	): Promise<{ text: string; truncated: boolean }> {
+		const content: unknown = attachments && attachments.length > 0
+			? [
+				...attachments.map((att) => (
+					att.kind === 'pdf'
+						? {
+							type: 'document',
+							source: { type: 'base64', media_type: 'application/pdf', data: att.base64Data },
+						}
+						: {
+							type: 'image',
+							source: { type: 'base64', media_type: att.mimeType, data: att.base64Data },
+						}
+				)),
+				{ type: 'text', text: prompt },
+			]
+			: prompt;
 		const response = await requestUrlJson<AnthropicMessageResponse>(ANTHROPIC_MESSAGES_URL, {
 			method: 'POST',
 			headers: {
@@ -36,7 +57,7 @@ export class AnthropicProvider extends AbstractProvider {
 			body: {
 				model: this.model,
 				max_tokens: DEFAULT_ANTHROPIC_MAX_TOKENS,
-				messages: [{ role: 'user', content: prompt }],
+				messages: [{ role: 'user', content }],
 			},
 			timeoutMs: this.requestTimeoutMs,
 			signal,

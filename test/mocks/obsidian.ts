@@ -65,6 +65,33 @@ export class Modal {
 	}
 }
 
+export class FuzzySuggestModal<T> extends Modal {
+	setPlaceholder(_placeholder: string): this {
+		return this;
+	}
+
+	getItems(): T[] {
+		return [];
+	}
+
+	getItemText(item: T): string {
+		return String(item);
+	}
+
+	onChooseItem(_item: T): void { }
+}
+
+export class TFile {
+	path = '';
+	name = '';
+	extension = '';
+	stat = { size: 0 };
+}
+
+export function loadPdfJs(): Promise<unknown> {
+	return Promise.reject(new Error('loadPdfJs mock not implemented for this test'));
+}
+
 export class ConfirmationModal extends Modal {
 	buttonContainerEl: HTMLElement;
 

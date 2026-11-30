@@ -1,14 +1,25 @@
 import type { App } from 'obsidian';
 import { Modal, Setting, setIcon } from 'obsidian';
 import type { QueuedRun, RunQueueService } from '../../queue/runQueueService';
-import type { QueueRunResult } from '../../types';
+import type { CollectionItemStatus, QueueRunResult } from '../../types';
 import { createCard } from '../shared/cards';
 
 const MAX_VISIBLE_HISTORY = 10;
 type QueueStatus = QueueRunResult['outcome'] | 'queued' | 'running';
 
+interface QueueSubItem {
+	key: string;
+	position: number;
+	title: string;
+	status: CollectionItemStatus;
+	stage?: string;
+	reason?: string;
+	canCancel: boolean;
+}
+
 export class QueueModal extends Modal {
 	private offListener?: () => void;
+	private expandedRunIds = new Set<string>();
 
 	constructor(app: App, private readonly runQueue: RunQueueService) {
 		super(app);
@@ -115,35 +126,116 @@ export class QueueModal extends Modal {
 	}
 
 	private renderActiveRun(container: HTMLElement, run: QueuedRun): void {
-		this.renderRunRow(container, run.displayTitle, 'running', undefined, () => {
-			this.runQueue.cancelRun(run.id);
+		const subItems: QueueSubItem[] | undefined = run.collectionItems?.map((item) => ({
+			key: item.key,
+			position: item.position,
+			title: item.title,
+			status: item.status,
+			stage: item.stage,
+			reason: item.reason,
+			canCancel: item.status === 'queued' || item.status === 'running',
+		}));
+		this.renderRunRow(container, {
+			runId: run.id,
+			title: run.displayTitle,
+			status: 'running',
+			subItems,
+			onCancel: () => this.runQueue.cancelRun(run.id),
+			onCancelItem: (itemKey) => this.runQueue.cancelCollectionItem(run.id, itemKey),
 		});
 	}
 
 	private renderQueuedRun(container: HTMLElement, run: QueuedRun): void {
-		this.renderRunRow(container, run.displayTitle, 'queued', undefined, () => {
-			this.runQueue.cancelRun(run.id);
+		const subItems: QueueSubItem[] | undefined = run.collectionItems?.map((item) => ({
+			key: item.key,
+			position: item.position,
+			title: item.title,
+			status: item.status,
+			stage: item.stage,
+			reason: item.reason,
+			canCancel: item.status === 'queued',
+		}));
+		this.renderRunRow(container, {
+			runId: run.id,
+			title: run.displayTitle,
+			status: 'queued',
+			subItems,
+			onCancel: () => this.runQueue.cancelRun(run.id),
+			onCancelItem: (itemKey) => this.runQueue.cancelCollectionItem(run.id, itemKey),
 		});
 	}
 
 	private renderHistoryEntry(container: HTMLElement, entry: QueueRunResult): void {
-		this.renderRunRow(container, entry.displayTitle, entry.outcome, entry.reason);
+		const subItems: QueueSubItem[] | undefined = entry.kind !== 'video' && entry.entries.length > 0
+			? entry.entries.map((item) => ({
+				key: `${item.position}:${item.url}`,
+				position: item.position,
+				title: item.title,
+				status: item.outcome,
+				reason: item.reason,
+				canCancel: false,
+			}))
+			: undefined;
+		this.renderRunRow(container, {
+			runId: entry.runId,
+			title: entry.displayTitle,
+			status: entry.outcome,
+			reason: entry.reason,
+			subItems,
+		});
 	}
 
 	private renderRunRow(
 		container: HTMLElement,
-		title: string,
-		status: QueueStatus,
-		reason?: string,
-		onCancel?: () => void,
+		opts: {
+			runId: string;
+			title: string;
+			status: QueueStatus;
+			reason?: string;
+			subItems?: QueueSubItem[];
+			onCancel?: () => void;
+			onCancelItem?: (itemKey: string) => void;
+		},
 	): void {
-		const row = container.createDiv({ cls: 'ytkn-queue-modal__row' });
+		const { runId, title, status, reason, subItems, onCancel, onCancelItem } = opts;
+		const hasSubItems = Boolean(subItems && subItems.length > 0);
+		const isExpanded = hasSubItems && this.expandedRunIds.has(runId);
+
+		const group = container.createDiv({ cls: 'ytkn-queue-modal__run-group' });
+		const row = group.createDiv({ cls: 'ytkn-queue-modal__row' });
+
+		if (hasSubItems) {
+			const expandBtn = row.createEl('button', {
+				attr: {
+					type: 'button',
+					'aria-expanded': String(isExpanded),
+					'aria-label': `${isExpanded ? 'Collapse' : 'Expand'} videos for ${title}`,
+				},
+				cls: 'ytkn-queue-modal__expand-btn',
+			});
+			setIcon(expandBtn, isExpanded ? 'chevron-down' : 'chevron-right');
+			expandBtn.addEventListener('click', () => {
+				if (this.expandedRunIds.has(runId)) {
+					this.expandedRunIds.delete(runId);
+				} else {
+					this.expandedRunIds.add(runId);
+				}
+				this.render();
+			});
+		}
+
 		const info = row.createDiv({ cls: 'ytkn-queue-modal__row-info' });
 		info.createSpan({
 			attr: { title },
 			text: title,
 			cls: 'ytkn-queue-modal__run-title',
 		});
+		if (hasSubItems && subItems) {
+			info.createSpan({
+				text: summarizeSubItems(subItems),
+				cls: 'ytkn-queue-modal__sub-summary',
+			});
+		}
 		if (reason && status !== 'completed') {
 			info.createSpan({ text: reason, cls: 'ytkn-queue-modal__reason' });
 		}
@@ -162,5 +254,62 @@ export class QueueModal extends Modal {
 			});
 			cancelButton.addEventListener('click', onCancel);
 		}
+
+		if (isExpanded && subItems) {
+			const sublist = group.createDiv({ cls: 'ytkn-queue-modal__sublist' });
+			for (const item of subItems) {
+				this.renderSubItemRow(sublist, item, onCancelItem);
+			}
+		}
 	}
+
+	private renderSubItemRow(
+		container: HTMLElement,
+		item: QueueSubItem,
+		onCancelItem?: (itemKey: string) => void,
+	): void {
+		const subRow = container.createDiv({ cls: 'ytkn-queue-modal__subrow' });
+		const info = subRow.createDiv({ cls: 'ytkn-queue-modal__row-info' });
+		const label = `${item.position}. ${item.title}`;
+		info.createSpan({
+			attr: { title: label },
+			text: label,
+			cls: 'ytkn-queue-modal__subrow-title',
+		});
+		const detail = item.status === 'running' ? item.stage : item.status !== 'completed' ? item.reason : undefined;
+		if (detail) {
+			info.createSpan({ text: detail, cls: 'ytkn-queue-modal__reason' });
+		}
+		const actions = subRow.createDiv({ cls: 'ytkn-queue-modal__row-actions' });
+		const badgeText = item.status.charAt(0).toUpperCase() + item.status.slice(1);
+		actions.createSpan({
+			attr: { 'aria-label': `Status: ${badgeText}` },
+			text: badgeText,
+			cls: `ytkn-queue__badge ytkn-queue__badge--${item.status}`,
+		});
+		if (item.canCancel && onCancelItem) {
+			const cancelBtn = actions.createEl('button', {
+				attr: { 'aria-label': `Cancel ${item.title}`, type: 'button' },
+				text: 'Cancel',
+				cls: 'ytkn-queue-modal__cancel-btn ytkn-queue-modal__sub-cancel-btn',
+			});
+			cancelBtn.addEventListener('click', () => onCancelItem(item.key));
+		}
+	}
+}
+
+function summarizeSubItems(items: QueueSubItem[]): string {
+	const total = items.length;
+	const completed = items.filter((i) => i.status === 'completed').length;
+	const failed = items.filter((i) => i.status === 'failed').length;
+	const skipped = items.filter((i) => i.status === 'skipped').length;
+	const canceled = items.filter((i) => i.status === 'canceled').length;
+	const running = items.filter((i) => i.status === 'running').length;
+	const parts = [`${total} video${total === 1 ? '' : 's'}`];
+	if (completed > 0) parts.push(`${completed} done`);
+	if (running > 0) parts.push(`${running} running`);
+	if (failed > 0) parts.push(`${failed} failed`);
+	if (skipped > 0) parts.push(`${skipped} skipped`);
+	if (canceled > 0) parts.push(`${canceled} canceled`);
+	return parts.join(' · ');
 }

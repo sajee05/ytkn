@@ -87,4 +87,21 @@ describe('GeminiProvider', () => {
 
 		await expect(request).rejects.toThrow('Canceled');
 	});
+
+	it('includes inlineData parts when binary attachments are provided', async () => {
+		const requestUrlSpy = vi.spyOn(obsidian, 'requestUrl').mockResolvedValue(generateResponse({
+			candidates: [{ content: { parts: [{ text: 'summary with pdf' }] }, finishReason: 'STOP' }],
+		}));
+		const provider = new GeminiProvider('key', 'gemini-3.8-flash', 0.3, 300000);
+
+		await expect(provider.summarizeVideo('prompt', undefined, [
+			{ name: 'doc.pdf', mimeType: 'application/pdf', base64Data: 'JVBERg==', sizeBytes: 5, kind: 'pdf' },
+		])).resolves.toBe('summary with pdf');
+
+		const body = JSON.parse((requestUrlSpy.mock.calls[0][0] as any).body);
+		expect(body.contents[0].parts).toEqual([
+			{ inlineData: { mimeType: 'application/pdf', data: 'JVBERg==' } },
+			{ text: 'prompt' },
+		]);
+	});
 });

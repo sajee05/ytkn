@@ -75,6 +75,7 @@ const LEVEL_GUIDES: Record<string, Record<string, string>> = {
 
 interface ChunkingOptions {
 	model?: ModelConfig | null;
+	extraContextTokens?: number;
 }
 
 interface PromptRuntimeOptions {
@@ -122,6 +123,7 @@ ${body}`;
 		const fullPromptBudget = this.getTranscriptBudgetTokens(
 			this.buildTranscriptPromptPrefix(transcript, videoUrl),
 			options.model,
+			options.extraContextTokens,
 		);
 
 		if (this.estimateTokens(transcriptText) <= fullPromptBudget) {
@@ -131,6 +133,7 @@ ${body}`;
 		const chunkPromptBudget = this.getTranscriptBudgetTokens(
 			this.buildChunkPrompt(transcript, videoUrl, '', 1, 2),
 			options.model,
+			options.extraContextTokens,
 		);
 
 		return this.chunkTranscriptLines(transcript, Math.max(MIN_TRANSCRIPT_BUDGET_TOKENS, chunkPromptBudget));
@@ -145,6 +148,7 @@ ${body}`;
 		const fullPromptBudget = this.getTranscriptBudgetTokens(
 			this.buildAddonsPromptPrefix(transcript, videoUrl),
 			options.model,
+			options.extraContextTokens,
 		);
 
 		if (this.estimateTokens(transcriptText) <= fullPromptBudget) {
@@ -154,6 +158,7 @@ ${body}`;
 		const chunkPromptBudget = this.getTranscriptBudgetTokens(
 			this.buildAddonsChunkPrompt(transcript, videoUrl, '', 1, 2),
 			options.model,
+			options.extraContextTokens,
 		);
 
 		return this.chunkTranscriptLines(transcript, Math.max(MIN_TRANSCRIPT_BUDGET_TOKENS, chunkPromptBudget));
@@ -429,9 +434,10 @@ Video metadata (renderer adds this automatically; do not repeat it inside the bo
 	private getTranscriptBudgetTokens(
 		promptWithoutTranscript: string,
 		model: ModelConfig | null | undefined,
+		extraContextTokens = 0,
 	): number {
 		const contextWindow = this.getContextWindowTokens(model);
-		const promptOverheadTokens = this.estimateTokens(promptWithoutTranscript);
+		const promptOverheadTokens = this.estimateTokens(promptWithoutTranscript) + Math.max(0, extraContextTokens);
 		const safetyMarginTokens = Math.max(
 			MIN_TRANSCRIPT_BUDGET_TOKENS,
 			Math.round(contextWindow * 0.1),

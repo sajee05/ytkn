@@ -261,4 +261,63 @@ describe('QueueModal', () => {
 
 		expect(modal.contentEl.innerHTML).toBe('');
 	});
+
+	it('keeps playlist videos collapsed by default, expands on click, preserves state, and cancels individual items', async () => {
+		let controlsRef: any;
+		const worker: RunWorker = {
+			executeRun: vi.fn((_run: QueuedRun, signal: AbortSignal, controls) => {
+				controlsRef = controls;
+				controls?.setCollectionItems([
+					{ key: 'v1', videoId: 'v1', title: 'Video 1', url: 'https://youtu.be/v1', position: 1, status: 'queued' },
+					{ key: 'v2', videoId: 'v2', title: 'Video 2', url: 'https://youtu.be/v2', position: 2, status: 'queued' },
+				]);
+				controls?.startCollectionItem('v1');
+				return new Promise<QueueRunResult>((_, reject) => {
+					signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+				});
+			}),
+			resolveTitle: vi.fn().mockRejectedValue(new Error()),
+			persistBatchReport: vi.fn().mockResolvedValue(undefined),
+		};
+
+		const svc = new RunQueueService(worker);
+		const cancelItemSpy = vi.spyOn(svc, 'cancelCollectionItem');
+		svc.enqueueBatch({
+			urls: [{ url: 'https://youtube.com/playlist?list=PL1', kind: 'playlist' }],
+			options: { generateAiSummary: false },
+			targetPolicy: buildFolderTargetPolicy(),
+			reportPolicy: { include: false, location: 'generated-note' },
+		});
+		await flush();
+
+		const modal = new QueueModal(app, svc);
+		modal.open();
+
+		/* Collapsed by default */
+		expect(modal.contentEl.querySelector('.ytkn-queue-modal__sublist')).toBeNull();
+		const expandBtn = modal.contentEl.querySelector('.ytkn-queue-modal__expand-btn') as HTMLButtonElement | null;
+		expect(expandBtn).not.toBeNull();
+		expect(expandBtn?.getAttribute('aria-expanded')).toBe('false');
+
+		/* Expand shows all individual videos */
+		expandBtn!.click();
+		expect(modal.contentEl.querySelectorAll('.ytkn-queue-modal__subrow')).toHaveLength(2);
+		expect(modal.contentEl.textContent).toContain('1. Video 1');
+		expect(modal.contentEl.textContent).toContain('2. Video 2');
+
+		/* Live collection update preserves expanded state */
+		controlsRef.updateCollectionItem('v1', { stage: 'Generating summary…' });
+		expect(modal.contentEl.querySelectorAll('.ytkn-queue-modal__subrow')).toHaveLength(2);
+		expect(modal.contentEl.textContent).toContain('Generating summary…');
+
+		/* Canceling a queued subrow calls cancelCollectionItem and updates UI without canceling playlist */
+		const subCancelBtns = modal.contentEl.querySelectorAll('.ytkn-queue-modal__sub-cancel-btn');
+		expect(subCancelBtns).toHaveLength(2);
+		(subCancelBtns[1] as HTMLButtonElement).click();
+		expect(cancelItemSpy).toHaveBeenCalledWith(expect.any(String), 'v2');
+		expect(modal.contentEl.querySelectorAll('.ytkn-queue-modal__sub-cancel-btn')).toHaveLength(1);
+
+		svc.cancelAll();
+		await flush();
+	});
 });

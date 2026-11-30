@@ -226,4 +226,63 @@ describe('generateAiText', () => {
 		expect(promptService.splitTranscript).toHaveBeenNthCalledWith(1, transcript, transcript.url, { model: modelA });
 		expect(promptService.splitTranscript).toHaveBeenNthCalledWith(2, transcript, transcript.url, { model: modelB });
 	});
+
+	it('injects shared text context files without mutating prompt instructions and attaches binary PDFs', async () => {
+		const summarize = vi.fn(async () => 'summary with context');
+		providerFactoryMocks.createProvider.mockReset().mockReturnValue({ summarizeVideo: summarize });
+		const promptService = createPromptService({
+			buildPrompt: vi.fn(() => 'Instruction: stay crisp.\n\nTranscript:\nLine one.'),
+		});
+		const geminiModel: ModelConfig = {
+			name: 'gemini-3.8-flash',
+			displayName: 'Gemini 3.8 Flash',
+			provider: { name: 'Gemini', type: 'gemini', apiKey: 'g-key' },
+		};
+		const context = makeContext([geminiModel], promptService);
+		const target = {} as NoteInsertionTarget;
+		const progressState: ProgressState = { target, url: transcript.url, hasProgressContent: false };
+		const wfContext = {
+			targets: { upsertProgressContent: vi.fn(async () => undefined) },
+			onStatusBar: vi.fn(),
+		} as unknown as GenerationWorkflowContext;
+
+		const result = await generateAiText(
+			wfContext,
+			context,
+			transcript,
+			transcript.url,
+			target,
+			progressState,
+			new AbortController().signal,
+			true,
+			[
+				{
+					id: 't1',
+					name: 'notes.txt',
+					source: 'local',
+					mimeType: 'text/plain',
+					sizeBytes: 12,
+					kind: 'text',
+					textContent: 'Extra point.',
+				},
+				{
+					id: 'p1',
+					name: 'slides.pdf',
+					source: 'local',
+					mimeType: 'application/pdf',
+					sizeBytes: 16,
+					kind: 'pdf',
+					base64Data: 'JVBERg==',
+				},
+			],
+		);
+
+		expect(result.text).toBe('summary with context');
+		const [sentPrompt, sentSignal, sentAttachments] = summarize.mock.calls[0] as unknown as [string, AbortSignal, unknown[]];
+		expect(sentSignal).toBeInstanceOf(AbortSignal);
+		expect(sentPrompt).toContain('Instruction: stay crisp.');
+		expect(sentPrompt).toContain('Extra point.');
+		expect(sentAttachments).toHaveLength(1);
+		expect(sentAttachments[0]).toMatchObject({ name: 'slides.pdf', kind: 'pdf' });
+	});
 });
